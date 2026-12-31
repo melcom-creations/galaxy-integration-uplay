@@ -64,13 +64,21 @@ class UbisoftGame(object):
     from_local_configuration: bool = False
     galaxy_id: str = ''
 
+    @property
+    def status_key(self):
+        """Use the same identity for process tracking and installation status."""
+        return self.install_id or self.launch_id or self.space_id
+
+    @property
+    def library_id(self):
+        return self.galaxy_id or self.space_id or self.launch_id
+
     def as_local_game(self):
-        return LocalGame(self.galaxy_id or self.space_id or self.launch_id,
+        return LocalGame(self.library_id,
                          GameStatusTranslator[self.status])
 
     def as_galaxy_game(self):
-        passed_id = self.galaxy_id or self.space_id or self.launch_id
-        return Game(passed_id, self.name, [], LicenseInfo(LicenseType.SinglePurchase))
+        return Game(self.library_id, self.name, [], LicenseInfo(LicenseType.SinglePurchase))
 
 @dataclass
 class WatchedProcess(object):

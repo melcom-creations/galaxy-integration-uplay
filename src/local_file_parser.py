@@ -1,6 +1,6 @@
-import math
 import logging as log
 import yaml
+from protobuf_lite import iter_fields, ProtobufError, LENGTH_DELIMITED, VARINT
 
 from local_helper import get_local_game_path, get_game_installed_status
 from steam import get_steam_game_status
@@ -9,243 +9,46 @@ from consts import UBISOFT_CONFIGURATIONS_BLACKLISTED_NAMES
 
 from definitions import UbisoftGame, GameType, GameStatus
 
-class LocalParser(object):
-    def __init__(self):
-        self.configuration_raw = None
-        self.ownership_raw = None
-        self.settings_raw = None
-        self.parsed_games = None
 
-    def _convert_data(self, data):
-        # Calculate object size from the header bytes.
-        if data > 256 * 256:
-            data = data - (128 * 256 * math.ceil(data / (256 * 256)))
-            data = data - (128 * math.ceil(data / 256))
-        else:
-            if data > 256:
-                data = data - (128 * math.ceil(data / 256))
-        return data
-
-    def _parse_configuration_header(self, header, second_eight=False):
-        try:
-            offset = 1
-            multiplier = 1
-            record_size = 0
-            tmp_size = 0
-
-            if second_eight:
-                while header[offset] != 0x08 or (header[offset] == 0x08 and header[offset + 1] == 0x08):
-                    record_size += header[offset] * multiplier
-                    multiplier *= 256
-                    offset += 1
-                    tmp_size += 1
-            else:
-                while header[offset] != 0x08 or record_size == 0:
-                    record_size += header[offset] * multiplier
-                    multiplier *= 256
-                    offset += 1
-                    tmp_size += 1
-
-            record_size = self._convert_data(record_size)
-
-            offset += 1  # skip 0x08
-
-            # Look for launch_id.
-            multiplier = 1
-            launch_id = 0
-
-            while header[offset] != 0x10 or header[offset + 1] == 0x10:
-                launch_id += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id = self._convert_data(launch_id)
-
-            offset += 1  # skip 0x10
-
-            multiplier = 1
-            launch_id_2 = 0
-            while header[offset] != 0x1A or (header[offset] == 0x1A and header[offset + 1] == 0x1A):
-                launch_id_2 += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id_2 = self._convert_data(launch_id_2)
-
-            # If the object size is smaller than 128 bytes, the secondary size may not use two bytes.
-            if record_size - offset < 128 <= record_size:
-                tmp_size -= 1
-                record_size += 1
-
-            # If parsing lands in the middle of the header, return normalized values.
-            # Return the YAML size and launch_id at the end of the record as well.
-            return record_size - offset, launch_id, launch_id_2, offset + tmp_size + 1
-        except:
-            # Something went wrong; do not crash.
-            # Return zeroes so the caller can handle it later.
-            # Advance 10 bytes in the configuration file to find the next game.
-            return 0, 0, 0, 10
-
-    def _parse_ownership_header(self, header):
-        offset = 1
-        multiplier = 1
-        record_size = 0
-        tmp_size = 0
-        if header[offset - 1] == 0x0a:
-            while header[offset] != 0x08 or record_size == 0:
-                record_size += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-                tmp_size += 1
-
-            record_size = self._convert_data(record_size)
-
-            offset += 1  # skip 0x08
-
-            # look for launch_id
-            multiplier = 1
-            launch_id = 0
-
-            while header[offset] != 0x10 or header[offset + 1] == 0x10:
-                launch_id += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id = self._convert_data(launch_id)
-
-            offset += 1  # skip 0x10
-
-            multiplier = 1
-            launch_id_2 = 0
-            while header[offset] != 0x22:
-                launch_id_2 += header[offset] * multiplier
-                multiplier *= 256
-                offset += 1
-
-            launch_id_2 = self._convert_data(launch_id_2)
-            return launch_id, launch_id_2, record_size + tmp_size + 1
-        else:
-            return None, None, None
-
-    def _parse_configuration(self):
-        configuration_content = self.configuration_raw
-        global_offset = 0
-        records = {}
-        if configuration_content:
+class LocalParser:
+    @staticmethod
+    def _records(data):
+        """Keep valid neighboring records when a single nested message is malformed."""
+        for field, wire, payload in iter_fields(data):
+            if field != 1 or wire != LENGTH_DELIMITED:
+                continue
+            record = {}
             try:
-                while global_offset < len(configuration_content):
-                    data = configuration_content[global_offset:]
-                    object_size, install_id, launch_id, header_size = self._parse_configuration_header(data)
+                for key, kind, value in iter_fields(payload):
+                    if (key in (1, 2) and kind == VARINT and 0 < value <= 0xFFFFFFFF
+                            or key == 3 and kind == LENGTH_DELIMITED):
+                        record.setdefault(key, value)
+            except ProtobufError:
+                log.warning("Skipping a malformed Ubisoft cache record")
+                continue
+            if 1 in record:
+                yield record
 
-                    launch_id = install_id if launch_id == 0 or launch_id == install_id else launch_id
+    def get_owned_local_games(self, data):
+        return {str(record[key]) for record in self._records(data)
+                for key in (1, 2) if key in record}
 
-                    if object_size > 500:
-                        records[install_id] = {'size': object_size, 'offset': global_offset + header_size, 'install_id': install_id, 'launch_id': launch_id}
-                    global_offset_tmp = global_offset
-                    global_offset += object_size + header_size
-
-                    if global_offset < len(configuration_content) and configuration_content[global_offset] != 0x0A:
-                        object_size, _, _, header_size = self._parse_configuration_header(data, True)
-                        global_offset = global_offset_tmp + object_size + header_size
-            except:
-                log.exception("parse_configuration failed with exception. Possibly 'configuration' file corrupted")
-        return records
-
-    def _parse_ownership(self):
-        ownership_content = self.ownership_raw
-        if not ownership_content:
-            return []
-        global_offset = 0x108
-        records = []
+    @staticmethod
+    def get_game_tags(data):
+        favorites, hidden = set(), set()
         try:
-            while global_offset < len(ownership_content):
-                data = ownership_content[global_offset:]
-                launch_id, launch_id2, record_size = self._parse_ownership_header(data)
-                if launch_id and launch_id2 and record_size:
-                    records.append(launch_id)
-                    if launch_id2 != launch_id:
-                        records.append(launch_id2)
-                    global_offset += record_size
-                else:
-                    break
-        except:
-            log.exception("parse_ownership failed with exception. Possibly 'ownership' file corrupted")
-            return []
-        return records
-
-    def _parse_user_settings(self):
-        def get_game_id(data, rec_size):
-            i = 0
-            multiplier = 1
-            game_id = 0
-            while i < rec_size:
-                game_id += data[i] * multiplier
-                multiplier *= 256
-                i += 1
-
-            if game_id > 256 * 256:
-                game_id -= (128 * 256 * math.ceil(game_id / (256 * 256)))
-                game_id -= (128 * math.ceil(game_id / 256))
-            else:
-                if game_id > 256:
-                    game_id -= (128 * math.ceil(game_id / 256))
-
-            return str(game_id)
-        """
-            0Ah - file start
-            0Ah - hidden games records
-                00h -> no hidden games
-                !00h -> hidden games (hidden games total entry size)
-                    0Ah - SEPARATOR
-                    03h - RECORD SIZE
-                    08h - SEPARATOR
-                    [RECORD_SIZE-1] -> game_ID in konrad's format
-                    [..]
-            12h -> fav games records 
-                00h -> no fav games
-                !00h -> fav games (fav games total entry size)
-                    0Ah - SEPARATOR
-                    03h - RECORD SIZE
-                    08h - SEPARATOR
-                    [RECORD_SIZE-1] -> game_ID in konrad's format
-                    [..]
-        """
-        global_offset = 1
-        fav = set()
-        hidden = set()
-        data = self.settings_raw
-        if not data or len(data) <= global_offset:
-            return fav, hidden
-        if data[global_offset] != 0:
-            buffer = int(data[global_offset])
-            fav_records = data[global_offset + 1:global_offset + buffer + 1]
-        else:
-            fav_records = []
-
-        global_offset = len(fav_records) + 3
-        if global_offset >= len(data):
-            return fav, hidden
-        if data[global_offset] != 0:
-            buffer = int(data[global_offset])
-            hidden_records = data[global_offset + 1:global_offset + buffer + 1]
-        else:
-            hidden_records = []
-
-        pos = 0
-        while pos < len(fav_records):
-            rec_size = fav_records[pos + 1] - 1
-            rec_data = fav_records[pos + 3:pos + 3 + rec_size]
-            fav.add(get_game_id(rec_data, rec_size))
-            pos += rec_size + 3
-
-        pos = 0
-        while pos < len(hidden_records):
-            rec_size = hidden_records[pos + 1] - 1
-            rec_data = hidden_records[pos + 3:pos + 3 + rec_size]
-            hidden.add(get_game_id(rec_data, rec_size))
-            pos += rec_size + 3
-
-        return fav, hidden
+            for number, wire, section in iter_fields(data or b""):
+                if wire != LENGTH_DELIMITED or number not in (1, 2):
+                    continue
+                target = favorites if number == 1 else hidden
+                for field, kind, item in iter_fields(section):
+                    if field == 1 and kind == LENGTH_DELIMITED:
+                        for key, item_type, value in iter_fields(item):
+                            if key == 1 and item_type == VARINT:
+                                target.add(str(value))
+        except ProtobufError:
+            log.warning("Incomplete Ubisoft library settings")
+        return favorites, hidden
 
     def _get_game_name_from_yaml(self, game_yaml):
         game_name = ''
@@ -283,7 +86,9 @@ class LocalParser(object):
         elif 'steam' in game_yaml['root']['start_game']:
             path = game_yaml['root']['start_game']['steam']['game_installation_status_register']
             third_party_id = game_yaml['root']['start_game']['steam']['steam_app_id']
-        return path, third_party_id
+        if not isinstance(path, str) or not str(third_party_id).isascii() or not str(third_party_id).isdecimal():
+            raise ValueError("Invalid Steam app ID")
+        return path, str(third_party_id)
 
     def _get_registry_properties_from_yaml(self, game_yaml):
         special_registry_path = ''
@@ -298,19 +103,16 @@ class LocalParser(object):
 
     def _parse_game(self, game_yaml, install_id, launch_id):
         path = ''
-        space_id = ''
         third_party_id = ''
         special_registry_path = ''
         status = GameStatus.NotInstalled
         game_type = GameType.New
-        game_name = ''
         exe = ''
         launch_id = str(launch_id)
         install_id = str(install_id)
 
-        if 'space_id' in game_yaml['root']:
-            space_id = game_yaml['root']['space_id']
-        else:
+        space_id = str(game_yaml['root'].get('space_id') or '').strip()
+        if not space_id:
             game_type = GameType.Legacy
 
         if 'third_party_platform' in game_yaml['root']:
@@ -321,7 +123,7 @@ class LocalParser(object):
 
                 # Steam-linked Ubisoft games can still be installed and tracked by Ubisoft Connect.
                 # Prefer the Ubisoft local install entry when it exists, then fall back to Steam.
-                local_path = get_local_game_path('', launch_id)
+                local_path = get_local_game_path('', launch_id, install_id)
                 if local_path:
                     status = get_game_installed_status(local_path)
                     if status == GameStatus.NotInstalled:
@@ -331,17 +133,15 @@ class LocalParser(object):
                 else:
                     status = get_steam_game_status(path)
             elif third_party_name == 'origin':
-                log.info(f"Origin game found {game_yaml}")
-                # game_type = GameType.Origin
-                # path = game_yaml['root']['third_party_platform']['platform_installation_status']['register']
-                # todo status = _return_origin_game_status(path)
+                log.debug("Found an EA-linked configuration for product %s", install_id)
         else:
             try:
                 special_registry_path, exe = self._get_registry_properties_from_yaml(game_yaml)
-            except Exception as e:
-                log.info(f"Unable to read registry path for game {launch_id}: {repr(e)}")
+            except (KeyError, TypeError, IndexError, AttributeError):
+                # Registry overrides are optional for native Ubisoft installations.
+                pass
 
-            path = get_local_game_path(special_registry_path, launch_id)
+            path = get_local_game_path(special_registry_path, launch_id, install_id)
             if path:
                 status = get_game_installed_status(path, exe, special_registry_path)
 
@@ -360,7 +160,6 @@ class LocalParser(object):
                          f"no real title could be resolved (likely an internal third-party ownership stub)")
                 return None
 
-        log.info(f"Parsed game from configuration {space_id}, {install_id}, {game_name}, {launch_id}")
         return UbisoftGame(
             space_id=space_id,
             launch_id=launch_id,
@@ -375,34 +174,23 @@ class LocalParser(object):
             from_local_configuration=True
         )
 
-    def parse_games(self, configuration_data):
-        self.configuration_raw = configuration_data
-
-        configuration_records = self._parse_configuration()
-        for _, game in configuration_records.items():
-            if game['size']:
-                stream = self.configuration_raw[game['offset']: game['offset'] + game['size']].decode("utf8", errors='ignore')
-                if stream and 'start_game' in stream:
-                    try:
-                        yaml_object = yaml.safe_load(stream.replace('\t', ' '))
-                        if not isinstance(yaml_object, dict) or 'root' not in yaml_object:
-                            log.warning(f"Skipping malformed configuration record "
-                                        f"install_id={game.get('install_id')}: missing/invalid 'root' section")
-                            continue
-                        parsed_game = self._parse_game(yaml_object, game['install_id'], game['launch_id'])
-                        if parsed_game is not None:
-                            yield parsed_game
-                    except yaml.YAMLError as e:
-                        log.error(f"Skipping configuration record install_id={game.get('install_id')} "
-                                  f"due to a YAML parsing error: {repr(e)}")
-                    except (KeyError, TypeError, ValueError) as e:
-                        log.error(f"Skipping configuration record install_id={game.get('install_id')} "
-                                  f"due to an unexpected structure: {repr(e)}")
-
-    def get_owned_local_games(self, ownership_data):
-        self.ownership_raw = ownership_data
-        return self._parse_ownership()
-
-    def get_game_tags(self, settings_data):
-        self.settings_raw = settings_data
-        return self._parse_user_settings()
+    def parse_games(self, data):
+        for record in self._records(data):
+            content = record.get(3, b"")
+            if b"start_game" not in content:
+                continue
+            install_id = record[1]
+            launch_id = record.get(2, install_id)
+            try:
+                stream = content.decode("utf-8-sig").replace("\t", " ")
+                config = yaml.safe_load(stream)
+                root = config.get("root") if isinstance(config, dict) else None
+                if not isinstance(root, dict) or "start_game" not in root:
+                    continue
+                game = self._parse_game(config, install_id, launch_id)
+                if game is not None:
+                    yield game
+            except (yaml.YAMLError, KeyError, TypeError, ValueError, IndexError,
+                    AttributeError, OverflowError, RecursionError, OSError) as exc:
+                log.warning("Skipping malformed Ubisoft configuration %s (%s)",
+                            install_id, type(exc).__name__)

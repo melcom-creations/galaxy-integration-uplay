@@ -1,10 +1,13 @@
-from definitions import SYSTEM, System
+import logging as log
+import os
+import re
+from importlib import import_module
+from pathlib import Path
+from typing import Any
 
 from consts import UBISOFT_REGISTRY_LAUNCHER, UBISOFT_WOW6432_REGISTRY_LAUNCHER, APPDATA_PATH
-import os
-import logging as log
-from importlib import import_module
-from typing import Any
+from definitions import SYSTEM, System
+from vdat import VdatError, decrypt_vdat
 
 winreg: Any = None
 ctypes: Any = None
@@ -15,58 +18,87 @@ if SYSTEM == System.WINDOWS:
 
 class LocalClient(object):
     def __init__(self):
-        self.last_modification_times = None
-        self.configurations_path = None
-        self.ownership_path = None
-        self.settings_path = None
         self.launcher_log_path = None
         self.user_id = None
-        self._is_installed = None
+        self._is_installed = False
+        self._roots = ()
+        self._last_snapshot = None
         self.refresh()
 
     def initialize(self, user_id):
-        if not user_id:
-            log.warning("Initialized with null user id!")
-        log.info('Setting user id')
-        self.user_id = user_id
+        # Account IDs are file names supplied by the signed-in Ubisoft session.
+        self.user_id = user_id if isinstance(user_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", user_id) else None
         self.refresh()
-        # Start tracking the ownership file when it exists.
-        self.ownership_changed()
+        self._last_snapshot = self.cache_snapshot()
 
-    def ownership_accessible(self):
-        if self.ownership_path is None:
+    def _candidates(self, folder, name):
+        if not name:
+            return ()
+        return tuple(root / folder / (name + suffix)
+                     for suffix in (".vdat", "") for root in self._roots)
+
+    @staticmethod
+    def _exists(path):
+        try:
+            return path.is_file()
+        except OSError:
             return False
-        else:
-            return os.access(self.ownership_path, os.R_OK)
+
+    @property
+    def configuration_paths(self):
+        return self._candidates("configuration", "configurations")
+
+    @property
+    def ownership_paths(self):
+        return self._candidates("ownership", self.user_id)
 
     def settings_accessible(self):
-        if self.settings_path is None:
-            return False
-        else:
-            return os.access(self.settings_path, os.R_OK)
+        return self._settings_path() is not None
 
-    def configurations_accessible(self):
-        if self.configurations_path is None:
-            return False
-        else:
-            return os.access(self.configurations_path, os.R_OK)
-
-    def __read_file(self, filepath):
-        try:
-            with open(filepath, 'rb') as f:
-                return f.read()
-        except (FileExistsError, OSError, IOError) as e:
-            log.warning(f'file not found [{e}]')
-            return None
-
-    def read_config(self):
-        return self.__read_file(self.configurations_path)
-
-    def read_ownership(self):
-        return self.__read_file(self.ownership_path)
+    def _settings_path(self):
+        # Older settings can be stale once the client starts writing VDAT settings.
+        for path in self._candidates("settings", self.user_id):
+            if self._exists(path):
+                return None if path.suffix == ".vdat" else path
+        return None
 
     def read_settings(self):
-        return self.__read_file(self.settings_path)
+        path = self._settings_path()
+        if path:
+            try:
+                return path.read_bytes()
+            except OSError:
+                log.warning("Ubisoft library settings are unavailable")
+        return None
+
+    @staticmethod
+    def _read_candidates(paths, kind):
+        """Try each cache independently so a partial migration still works."""
+        for path in paths:
+            try:
+                if not path.is_file():
+                    continue
+                data = path.read_bytes()
+                if path.suffix == ".vdat":
+                    data = decrypt_vdat(data)
+                elif kind == "ownership":
+                    # The legacy file has a signature block before the protobuf message.
+                    data = data[0x108:]
+                if data:
+                    yield data
+            except (OSError, VdatError, OverflowError) as error:
+                log.warning("Cannot read Ubisoft %s cache (%s, %s)", kind,
+                            path.suffix or "legacy", type(error).__name__)
+
+    def configurations(self):
+        return self._read_candidates(self.configuration_paths, "configuration")
+
+    def uses_plain_configuration(self):
+        first = next((path for path in self.configuration_paths if self._exists(path)), None)
+        return first is not None and not first.suffix
+
+    def ownership(self):
+        return self._read_candidates(self.ownership_paths, "ownership")
 
     @property
     def is_installed(self):
@@ -77,9 +109,7 @@ class LocalClient(object):
 
     @property
     def was_user_logged_in(self):
-        if not self.ownership_path:
-            return False
-        return os.path.exists(self.ownership_path)
+        return any(self._exists(path) for path in self.ownership_paths)
 
     def _find_windows_client(self):
         # Try the native launcher key first, then the WOW6432Node key used on some installs.
@@ -98,87 +128,33 @@ class LocalClient(object):
         except OSError:
             return False, ''
 
-    def _resolve_cache_dir(self, install_path):
-        install_cache = os.path.join(install_path, "cache")
-        appdata_cache = os.path.join(APPDATA_PATH, "cache")
-
-        # Prefer the modern AppData cache when it actually exists, because current
-        # Ubisoft Connect installs often keep the live configuration there.
-        if os.path.isdir(appdata_cache):
-            log.info(f'Using AppData cache location: {appdata_cache}')
-            return appdata_cache
-
-        if os.path.isdir(install_cache):
-            return install_cache
-
-        # Neither location exists yet; default to the install-dir path to keep a stable fallback.
-        return install_cache
-
     def refresh(self):
-        if SYSTEM == System.MACOS:
+        if SYSTEM != System.WINDOWS:
             return
+        self._is_installed, install = self._find_windows_client()
+        self._roots = ()
+        self.launcher_log_path = None
+        if self._is_installed:
+            self._roots = tuple(dict.fromkeys((APPDATA_PATH / "cache", Path(install) / "cache")))
+            self.launcher_log_path = os.path.join(install, "logs", "launcher_log.txt")
 
-        exists, path = self._find_windows_client()
-        if exists:
-            if not self._is_installed:
-                log.info('Local client installed')
-                self._is_installed = True
-
-            cache_dir = self._resolve_cache_dir(path)
-            self.configurations_path = os.path.join(cache_dir, "configuration", "configurations")
-            self.launcher_log_path = os.path.join(path, "logs", "launcher_log.txt")
-
-            if self.user_id is not None:
-                appdata_ownership = os.path.join(APPDATA_PATH, "cache", "ownership", self.user_id)
-                appdata_settings = os.path.join(APPDATA_PATH, "cache", "settings", self.user_id)
-                install_ownership = os.path.join(cache_dir, "ownership", self.user_id)
-                install_settings = os.path.join(cache_dir, "settings", self.user_id)
-
-                if os.access(appdata_ownership, os.F_OK):
-                    self.ownership_path = appdata_ownership
-                    log.info('Using AppData path for ownership file')
-                else:
-                    self.ownership_path = install_ownership
-                    log.info('Using cache path for ownership file')
-
-                if os.access(appdata_settings, os.F_OK):
-                    self.settings_path = appdata_settings
-                    log.info('Using AppData path for settings file')
-                else:
-                    self.settings_path = install_settings
-                    log.info('Using cache path for settings file')
-        else:
-            if self._is_installed:
-                log.info('Local client uninstalled')
-            self._is_installed = False
-            self.configurations_path = None
-            self.ownership_path = None
-            self.settings_path = None
-            self.launcher_log_path = None
+    def cache_snapshot(self):
+        """Include both locations to detect file replacement and format changes."""
+        stamps = []
+        for path in self.configuration_paths + self.ownership_paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            stamps.append((path, stat.st_mtime_ns, stat.st_size))
+        return self.user_id, tuple(stamps)
 
     def ownership_changed(self):
-        # The status tick can run before authentication has supplied the Ubisoft
-        # user id.  In that state refresh() intentionally has no ownership path
-        # to build, so probing it would only produce a misleading warning.
-        if self.user_id is None:
+        if not self.user_id:
             return False
-
-        path = self.ownership_path
-        if path is None:
-            log.warning('Ownership file path is unavailable after Ubisoft client initialization')
+        if not self._is_installed:
             self.refresh()
-            return False
-
-        try:
-            stat = os.stat(path)
-        except FileNotFoundError:
-            log.warning(f'Ownership file at {path} path not present, user never logged in to uplay client.')
-            self.refresh()
-        except Exception as e:
-            log.exception(f'Stating {path} has failed: {str(e)}')
-            self.refresh()
-        else:
-            if stat.st_mtime != self.last_modification_times:
-                self.last_modification_times = stat.st_mtime
-                return True
-        return False
+        snapshot = self.cache_snapshot()
+        changed = snapshot != self._last_snapshot
+        self._last_snapshot = snapshot
+        return changed

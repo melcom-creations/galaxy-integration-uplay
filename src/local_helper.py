@@ -60,8 +60,10 @@ def _return_local_game_path(launch_id):
         return ""  # Game not installed / during installation
 
 
-def get_local_game_path(special_registry_path, launch_id):
-    local_game_path = _return_local_game_path(launch_id)
+def get_local_game_path(special_registry_path, launch_id, install_id=None):
+    local_game_path = _return_local_game_path(launch_id) if launch_id else ""
+    if not local_game_path and install_id and install_id != launch_id:
+        local_game_path = _return_local_game_path(install_id)
     if not local_game_path and special_registry_path:
         local_game_path = _return_local_game_path_from_special_registry(special_registry_path)
     return local_game_path

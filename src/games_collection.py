@@ -1,4 +1,3 @@
-import logging as log
 from consts import UBISOFT_CONFIGURATIONS_BLACKLISTED_NAMES
 from definitions import GameStatus, GameType
 
@@ -27,33 +26,6 @@ class GamesCollection(list):
             return False
         return True
 
-    def _copy_preferred_metadata(self, target, source):
-        if source.space_id:
-            target.space_id = source.space_id
-        if source.install_id:
-            target.install_id = source.install_id
-        if source.launch_id:
-            target.launch_id = source.launch_id
-        if source.path:
-            target.path = source.path
-        if source.special_registry_path:
-            target.special_registry_path = source.special_registry_path
-        if source.exe:
-            target.exe = source.exe
-        if source.third_party_id:
-            target.third_party_id = source.third_party_id
-        if source.type and target.type != GameType.Steam:
-            target.type = source.type
-        if source.from_local_configuration:
-            target.from_local_configuration = True
-        if self._has_useful_name(source) or not self._has_useful_name(target):
-            if source.name:
-                target.name = source.name
-
-    @staticmethod
-    def _same_space(current, incoming):
-        return bool(current.space_id and incoming.space_id and current.space_id == incoming.space_id)
-
     @staticmethod
     def _is_native_local(game):
         return game.from_local_configuration and game.type in (GameType.New, GameType.Legacy)
@@ -74,22 +46,6 @@ class GamesCollection(list):
             if source.name:
                 target.name = source.name
 
-    def _should_replace_metadata(self, current, incoming):
-        if self._status_rank(incoming.status) > self._status_rank(current.status):
-            return True
-
-        if current.space_id and incoming.space_id and current.space_id == incoming.space_id:
-            if current.type == GameType.Steam and incoming.type != GameType.Steam:
-                if self._has_useful_name(incoming) and not self._has_useful_name(current):
-                    return True
-                if incoming.install_id and incoming.launch_id and incoming.install_id == incoming.launch_id:
-                    return True
-
-        if self._has_useful_name(incoming) and not self._has_useful_name(current):
-            return True
-
-        return False
-
     def get_local_games(self):
         local_games = []
         for game in self:
@@ -100,77 +56,62 @@ class GamesCollection(list):
     def append(self, _):
         raise AssertionError('Method not available. Use extend')
 
-    def _extend_existing_game_entry(self, game):
-        for game_in_list in self:
-            if (game.space_id and game.space_id == game_in_list.space_id) or (game.install_id and game.install_id == game_in_list.install_id) or \
-                    (game.launch_id and game.launch_id == game_in_list.launch_id):
-                same_space = self._same_space(game_in_list, game)
-                incoming_native_local = same_space and self._is_native_local(game)
-                current_native_local = same_space and self._is_native_local(game_in_list)
-                incoming_steam_local = same_space and game.from_local_configuration and game.type == GameType.Steam
-                current_steam_local = same_space and game_in_list.from_local_configuration and game_in_list.type == GameType.Steam
+    def _match(self, incoming):
+        """Match a product alias only if both records can describe the same space."""
+        if incoming.space_id:
+            for current in self:
+                if current.space_id == incoming.space_id:
+                    return current
+        ids = {incoming.install_id, incoming.launch_id} - {"", None}
+        if ids:
+            for current in self:
+                if current.space_id and incoming.space_id:
+                    continue
+                if current.install_id in ids or current.launch_id in ids:
+                    return current
+        return None
 
-                if incoming_native_local and current_steam_local:
-                    log.info(
-                        f"Preferring native Ubisoft configuration for multi-source game {game.name} "
-                        f"over Steam-linked configuration"
-                    )
-                    self._replace_with_local_metadata(game_in_list, game)
-                elif current_native_local and incoming_steam_local:
-                    log.info(
-                        f"Keeping native Ubisoft configuration for multi-source game {game_in_list.name} "
-                        f"instead of Steam-linked configuration"
-                    )
-                else:
-                    if self._should_replace_metadata(game_in_list, game):
-                        log.debug(f"Extending existing game entry {game_in_list} with preferred metadata from {game}")
-                        self._copy_preferred_metadata(game_in_list, game)
-                    if game.install_id and game.launch_id and game.install_id != game.launch_id and (game_in_list.install_id == game_in_list.launch_id):
-                        log.debug(f"Extending existing game entry {game_in_list} with more specific install/launch id launch id: {game.launch_id} and install id: {game.install_id}")
-                        game_in_list.install_id = game.install_id
-                        game_in_list.launch_id = game.launch_id
-                    if game.install_id and not game_in_list.install_id:
-                        log.debug(f"Extending existing game entry {game_in_list} with launch id: {game.launch_id} and install id: {game.install_id}")
-                        game_in_list.install_id = game.install_id
-                        game_in_list.launch_id = game.launch_id
-                    if game.space_id and not game_in_list.space_id:
-                        log.debug(f"Extending existing game entry {game_in_list} with space id: {game.space_id}")
-                        game_in_list.space_id = game.space_id
-                    if self._status_rank(game.status) > self._status_rank(game_in_list.status):
-                        log.debug(f"Extending existing game entry {game_in_list} with installation status: {game.status}")
-                        game_in_list.status = game.status
-                        self._copy_preferred_metadata(game_in_list, game)
-                if game.owned is not None:
-                    log.debug(f"Extending existing game entry {game_in_list} with owned status: {game.owned}")
-                    game_in_list.owned = game.owned
-                if game.activation_id:
-                    log.debug(f"Extending existing game entry {game_in_list} with activation_id: {game.activation_id}")
-                    game_in_list.activation_id = game.activation_id
+    def _merge(self, current, incoming):
+        if incoming.from_local_configuration:
+            # One complete route must win. Mixing Steam IDs with native paths breaks launches.
+            native_preferred = self._is_native_local(incoming) and current.type == GameType.Steam
+            same_route = current.type == incoming.type
+            better_status = self._status_rank(incoming.status) > self._status_rank(current.status)
+            better_ids = current.install_id == current.launch_id and incoming.install_id != incoming.launch_id
+            if (not current.from_local_configuration or native_preferred
+                    or same_route and (better_status or better_ids)):
+                self._replace_with_local_metadata(current, incoming)
+
+        if self._has_useful_name(incoming) and not self._has_useful_name(current):
+            current.name = incoming.name
+        if not current.install_id and incoming.install_id:
+            current.install_id = incoming.install_id
+            current.launch_id = incoming.launch_id
+        if not current.space_id and incoming.space_id:
+            current.space_id = incoming.space_id
+        if incoming.owned is not None and (incoming.owned or current.owned is None):
+            current.owned = incoming.owned
+        if incoming.activation_id:
+            current.activation_id = incoming.activation_id
 
     def extend(self, games):
-        spaces = set([game.space_id for game in self if game.space_id])
-        installs = set([game.install_id for game in self if game.install_id])
-        launches = set([game.launch_id for game in self if game.launch_id])
-
         for game in games:
-            if game.space_id not in spaces and game.install_id not in installs and (game.launch_id not in launches and game.launch_id not in installs):
-                if game.space_id:
-                    spaces.add(game.space_id)
-                log.info(f"Adding new game to collection {game.name} {game.space_id} {game.launch_id}/{game.install_id}")
+            current = self._match(game)
+            if current is None:
                 super().append(game)
-            elif game.space_id in spaces or game.install_id in installs or game.launch_id in launches or game.launch_id in installs:
-                self._extend_existing_game_entry(game)
+            else:
+                self._merge(current, game)
 
     def __getitem__(self, key):
         if type(key) == int:
             return super().__getitem__(key)
         elif type(key) == str:
             for i in self:
-                if key in (i.launch_id, i.space_id):
+                if key and key in (i.library_id, i.launch_id, i.space_id, i.install_id):
                     return i
             raise KeyError(f'No game with id: {key}')
         else:
-            raise TypeError(f'Excpected str or int, got {type(key)}')
+            raise TypeError(f'Expected str or int, got {type(key)}')
 
     def get(self, key):
         try:

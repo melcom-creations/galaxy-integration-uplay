@@ -15,7 +15,7 @@ The steps below are for Windows. Dependencies are bundled; no separate Python in
 * Imports your owned Ubisoft Connect games into GOG Galaxy
 * Imports supported Ubisoft subscription games
 * Imports game time from Ubisoft Connect
-* Detects locally installed Ubisoft games
+* Detects locally installed Ubisoft games using current VDAT and older cache files
 * Installs, launches, and uninstalls games through Ubisoft Connect
 * Supports Ubisoft games linked to third-party launchers where available
 * Includes improved login reliability and current Ubisoft API identifiers
@@ -76,6 +76,12 @@ For the first synchronization after installing or updating the plugin:
 
 Restart Galaxy and the store app and try one synchronization. If the problem remains, collect a fresh log. A database reset is not required for this.
 
+### Local Game Detection on Windows
+
+Run Ubisoft Connect and Galaxy under the same Windows account. The plugin reads game configurations and ownership records from the local cache. If installed games are missing, sign in to Ubisoft Connect, let the library load, and sync integrations in Galaxy. Keep the cache files in place.
+
+Favorites and hidden games can only be imported from legacy settings files.
+
 ### Ubisoft+ Catalogue Availability
 
 Accounts without Ubisoft+ are detected through Ubisoft's subscription-status service. The legacy Ubisoft+ game catalogue service is currently unreachable, so catalogue imports for subscribed accounts may remain unavailable. During network failures, timeouts, temporary server errors or rate limits, the last confirmed catalogue for the current account and session is retained. Without confirmed data, the subscription import reports a failure instead of marking the subscription inactive. Owned-game library imports use separate data sources.
@@ -106,6 +112,10 @@ To undo: close Galaxy, rename the new database to an unused backup name, then re
 **Original Community Integration**  
 Friends of Galaxy  
 [Friends of Galaxy Ubisoft Connect integration](https://github.com/FriendsOfGalaxy/galaxy-integration-uplay)
+
+**Ubisoft Connect VDAT Cache Support**  
+alexhash and BellezaEmporium  
+[Ubisoft Connect cache reader](https://github.com/BellezaEmporium/galaxy-integration-uplay/tree/0.62.0/src)
 
 **64-bit Port, Maintenance and Improvements**  
 melcom

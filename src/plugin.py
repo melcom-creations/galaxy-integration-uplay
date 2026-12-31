@@ -39,7 +39,7 @@ import multiprocessing
 import subprocess
 import webbrowser
 from importlib import import_module
-from yaml import scanner
+from protobuf_lite import ProtobufError
 from urllib.parse import unquote
 from typing import Any, List, AsyncGenerator, Optional
 
@@ -56,7 +56,7 @@ from local_client import LocalClient
 from local_file_parser import LocalParser
 from local_game_status import ProcessWatcher, GameStatusNotifier
 from local_helper import get_local_game_path, get_size_at_path
-from definitions import GameStatus, UbisoftGame, GameType, System, SYSTEM
+from definitions import GameStatus, GameStatusTranslator, UbisoftGame, GameType, System, SYSTEM
 from stats import find_times
 from consts import AUTH_PARAMS, AUTH_JS
 from games_collection import GamesCollection
@@ -74,11 +74,15 @@ class UplayPlugin(Plugin):
         self.client = BackendClient(self)
         self.local_client = LocalClient()
         self.cached_game_statuses = {}
+        self._local_snapshot = None
+        self._local_lock = asyncio.Lock()
+        self._legacy_games = []
         self.games_collection = GamesCollection()
         self.process_watcher = ProcessWatcher()
         self.game_status_notifier = GameStatusNotifier(self.process_watcher)
         self.tick_count = 0
         self.updating_games = False
+        self._refresh_task = None
         self.owned_games_sent = False
         self.parsing_club_games = False
         self.parsing_entitlement_games = False
@@ -120,8 +124,7 @@ class UplayPlugin(Plugin):
                 raise AuthenticationRequired()
 
             if SYSTEM == System.WINDOWS:
-                self._parse_local_games()
-                self._parse_local_game_ownership()
+                await self._load_local_games()
 
             try:
                 await self._parse_entitlement_games()
@@ -143,16 +146,17 @@ class UplayPlugin(Plugin):
             except Exception as e:
                 log.warning("Ubisoft+ catalogue import unavailable: %r", e)
 
+            if SYSTEM == System.WINDOWS:
+                self._merge_legacy_games()
+                self._update_local_games_status()
             self.owned_games_sent = True
 
             for game in self.games_collection:
                 game.considered_for_sending = True
 
-            # Keep the owned filter: games_collection is not pre-filtered to owned-only
-            # entries (e.g. local configuration parsing can add a game with owned=None
-            # before the separate ownership file has been matched), so dropping this
-            # filter would leak unowned/unconfirmed games into the GOG library.
-            return [game.as_galaxy_game() for game in self.games_collection if game.owned]
+            # Local configurations include unowned titles and unnamed Steam aliases.
+            return [game.as_galaxy_game() for game in self.games_collection
+                    if game.owned and game.name and not game.name.startswith("steam_linked_")]
         except AuthenticationRequired:
             raise
         except Exception as e:
@@ -220,15 +224,14 @@ class UplayPlugin(Plugin):
 
             owned_space_ids = {space_id for space_id, _ in owned_entitlements if space_id}
             owned_product_ids = {product_id for _, product_id in owned_entitlements if product_id}
+            unscoped_products = {pid for sid, pid in owned_entitlements if pid and not sid}
 
             local_matches = 0
             newly_owned_local_games = 0
             for game in self.games_collection:
                 matches_space = bool(game.space_id and game.space_id in owned_space_ids)
-                matches_product = bool(
-                    (game.install_id and game.install_id in owned_product_ids)
-                    or (game.launch_id and game.launch_id in owned_product_ids)
-                )
+                products = unscoped_products if game.space_id else owned_product_ids
+                matches_product = game.install_id in products or game.launch_id in products
                 if matches_space or matches_product:
                     local_matches += 1
                     if game.owned is not True:
@@ -280,7 +283,7 @@ class UplayPlugin(Plugin):
 
                         space_id = str(game.get('spaceId') or game.get('id') or '').strip()
                         game_name = str(game.get('name') or '').strip()
-                        if not space_id or not game_name:
+                        if space_id not in batch or not game_name:
                             continue
 
                         product_id = str(product_ids_by_space.get(space_id) or '').strip()
@@ -378,75 +381,100 @@ class UplayPlugin(Plugin):
             while self.parsing_club_games:
                 await asyncio.sleep(0.2)
 
-    def _parse_local_games(self):
-        """Parsing local files should lead to every game having a launch id.
-        A game in the games_collection which doesn't have a launch id probably
-        means that a game was added through the get_club_titles request but its space id
-        was not present in configuration file and we couldn't find a matching launch id for it."""
-        if self.local_client.configurations_accessible():
+    def _read_local_files(self):
+        """Parse one complete source per cache so stale records cannot override current ones."""
+        parser = LocalParser()
+        games = []
+        owned = set()
+        for data in self.local_client.configurations():
             try:
-                configuration_data = self.local_client.read_config()
-                p = LocalParser()
-                games = []
-                for game in p.parse_games(configuration_data):
-                    games.append(game)
-                self.games_collection.extend(games)
-            except scanner.ScannerError as e:
-                log.error(f"Scanner error while parsing configuration, yaml is probably corrupted {repr(e)}")
+                games = list(parser.parse_games(data))
+            except ProtobufError:
+                log.warning("Skipping incomplete Ubisoft configuration cache")
+                continue
+            if games:
+                break
+        for data in self.local_client.ownership():
+            try:
+                owned = parser.get_owned_local_games(data)
+            except ProtobufError:
+                log.warning("Skipping incomplete Ubisoft ownership cache")
+                continue
+            if owned:
+                break
+        return games, owned
 
-    def _parse_local_game_ownership(self):
-        if self.local_client.ownership_accessible():
-            ownership_data = self.local_client.read_ownership()
-            p = LocalParser()
-            ownership_records = p.get_owned_local_games(ownership_data)
-            log.info(f"Ownership Records {ownership_records}")
-            for game in self.games_collection:
-                if game.install_id:
-                    if int(game.install_id) in ownership_records:
+    async def _load_local_games(self):
+        # Galaxy can request local and owned games concurrently during startup.
+        async with self._local_lock:
+            snapshot = self.local_client.cache_snapshot()
+            if snapshot == self._local_snapshot:
+                return
+            games, owned = await asyncio.to_thread(self._read_local_files)
+            if snapshot != self.local_client.cache_snapshot():
+                return
+            if not games:
+                return
+            self._local_snapshot = snapshot if owned else None
+            self._legacy_games = []
+            keep_numeric_id = self.local_client.uses_plain_configuration()
+            for game in games:
+                if not game.space_id:
+                    if game.launch_id in owned or game.install_id in owned:
                         game.owned = True
-                if game.launch_id:
-                    if int(game.launch_id) in ownership_records:
-                        game.owned = True
+                    if keep_numeric_id:
+                        game.galaxy_id = game.launch_id
+                    self._legacy_games.append(game)
+            self.games_collection.extend(game for game in games if game.space_id)
+            if keep_numeric_id:
+                self._merge_legacy_games()
+            log.info("Read %d Ubisoft game configurations and %d local product IDs", len(games), len(owned))
 
-    def _update_games(self):
-        self.updating_games = True
-        self._parse_local_games()
-        self._parse_local_game_ownership()
-        self.updating_games = False
+    def _merge_legacy_games(self):
+        # A local record without a space ID may already have a Galaxy entry
+        # through the online product ID. Resolve it before exporting numeric IDs.
+        self.games_collection.extend(self._legacy_games)
+        self._legacy_games = []
+
+    async def _refresh_local_games(self):
+        try:
+            if self.owned_games_sent:
+                previous = {game.library_id for game in self.games_collection if game.owned}
+                for game in await self.get_owned_games():
+                    if game.game_id not in previous:
+                        self.add_game(game)
+            else:
+                await self._load_local_games()
+                self._update_local_games_status()
+        except Exception:
+            log.exception("Unable to refresh Ubisoft game configurations")
+        finally:
+            self.updating_games = False
+
+    def _notify_status(self, game):
+        key = game.library_id
+        previous = self.cached_game_statuses.get(key, GameStatus.Unknown)
+        # Galaxy treats Unknown and NotInstalled alike. Redundant notifications
+        # can trigger individual playtime requests during a full library import.
+        if GameStatusTranslator[previous] != GameStatusTranslator[game.status]:
+            self.update_local_game_status(game.as_local_game())
+        self.cached_game_statuses[key] = game.status
 
     def _update_local_games_status(self):
-        cached_statuses = self.cached_game_statuses
-        if cached_statuses is None:
-            return
-
         for game in self.games_collection:
-            try:
-                self.game_status_notifier.update_game(game)
-                if game.status != cached_statuses[game.install_id]:
-                    log.info(f"Game {game.name} path changed: updating status from {cached_statuses[game.install_id]} to {game.status}")
-                    self.update_local_game_status(game.as_local_game())
-                    self.cached_game_statuses[game.install_id] = game.status
-            except KeyError:
-                self.game_status_notifier.update_game(game)
-                ''' If a game wasn't previously in a cache then and it appears with an installed or running status
-                 it most likely means that client was just installed '''
-                if game.status in [GameStatus.Installed, GameStatus.Running]:
-                    self.update_local_game_status(game.as_local_game())
-                self.cached_game_statuses[game.install_id] = game.status
+            self.game_status_notifier.update_game(game)
+            self._notify_status(game)
 
     if SYSTEM == System.WINDOWS:
         async def get_local_games(self):
-            self._parse_local_games()
-
-            local_games = []
-
+            await self._load_local_games()
+            if self.owned_games_sent:
+                self._merge_legacy_games()
             for game in self.games_collection:
-                self.cached_game_statuses[game.launch_id] = game.status
-                if game.status == GameStatus.Installed or game.status == GameStatus.Running:
-                    local_games.append(game.as_local_game())
-            self._update_local_games_status()
+                self.cached_game_statuses[game.library_id] = game.status
+                self.game_status_notifier.update_game(game)
             self.parsed_local_games = True
-            return local_games
+            return [game.as_local_game() for game in self.games_collection.get_local_games()]
 
     async def _add_new_games(self, games):
         try:
@@ -456,9 +484,9 @@ class UplayPlugin(Plugin):
         except Exception as e:
             log.warning(f"Refreshing entitlement games failed: {repr(e)}")
         await self._parse_club_games()
-        self._parse_local_game_ownership()
+
         for game in games:
-            if game.owned:
+            if game.owned and game.name and not game.name.startswith("steam_linked_"):
                 self.add_game(game.as_galaxy_game())
 
     async def prepare_game_times_context(self, game_ids):
@@ -528,7 +556,7 @@ class UplayPlugin(Plugin):
         async def launch_game(self, game_id):
             if not self.parsed_local_games:
                 await self.get_local_games()
-            elif not self.user_can_perform_actions():
+            if not self.user_can_perform_actions():
                 return
 
             for game in self.games_collection.get_local_games():
@@ -653,32 +681,19 @@ class UplayPlugin(Plugin):
         statuses = self.game_status_notifier.statuses
         new_games = []
         for game in self.games_collection:
-            try:
-                if statuses[game.install_id] == GameStatus.Installed and game.status in [GameStatus.NotInstalled,
-                                                                                         GameStatus.Unknown]:
-                    log.info(f"updating status for {game.name} to installed from not installed")
-                    game.status = GameStatus.Installed
-                    self.update_local_game_status(game.as_local_game())
-                elif statuses[game.install_id] == GameStatus.Installed and game.status == GameStatus.Running:
-                    log.info(f"updating status for {game.name} to installed from running")
-                    game.status = GameStatus.Installed
-                    self.update_local_game_status(game.as_local_game())
-                    asyncio.create_task(self.prevent_uplay_from_showing())
-                elif statuses[game.install_id] == GameStatus.Running and game.status != GameStatus.Running:
-                    log.info(f"updating status for {game.name} to running")
-                    game.status = GameStatus.Running
-                    self.update_local_game_status(game.as_local_game())
-                elif statuses[game.install_id] in [GameStatus.NotInstalled, GameStatus.Unknown] and game.status not in [GameStatus.NotInstalled, GameStatus.Unknown]:
-                    log.info(f"updating status for {game.name} to not installed")
-                    game.status = GameStatus.NotInstalled
-                    self.update_local_game_status(game.as_local_game())
-            except KeyError:
+            current = statuses.get(game.status_key)
+            if current is None:
                 continue
+            previous = game.status
+            if current != previous:
+                game.status = current
+                self._notify_status(game)
+                if previous == GameStatus.Running and current == GameStatus.Installed:
+                    asyncio.create_task(self.prevent_uplay_from_showing())
 
-            if self.owned_games_sent and not game.considered_for_sending:
+            if self.owned_games_sent and not self.updating_games and not game.considered_for_sending:
                 game.considered_for_sending = True
                 new_games.append(game)
-
         if new_games:
             asyncio.create_task(self._add_new_games(new_games))
 
@@ -716,7 +731,7 @@ class UplayPlugin(Plugin):
             for game in self.games_collection:
                 for requested_id in game_ids:
                     if game.launch_id == requested_id or game.space_id == requested_id:
-                        local_paths[requested_id] = get_local_game_path(game.special_registry_path, game.launch_id)
+                        local_paths[requested_id] = get_local_game_path(game.special_registry_path, game.launch_id, game.install_id)
             return local_paths
 
         async def get_local_size(self, game_id: str, context: Any) -> Optional[int]:
@@ -807,20 +822,16 @@ class UplayPlugin(Plugin):
                 self.game_status_notifier.launcher_log_path = self.local_client.launcher_log_path
             if self.tick_count % 9 == 0:
                 self._update_local_games_status()
-                if self.local_client.ownership_changed():
-                    if not self.updating_games:
-                        # Set the flag here, on the main thread, before scheduling the
-                        # worker. Setting it inside _update_games() itself left a window
-                        # (between run_in_executor() returning and the worker actually
-                        # starting) where a second reparse could be scheduled on top of
-                        # the first, since both ticks would see updating_games == False.
-                        self.updating_games = True
-                        log.info('Ownership file has been changed or created. Reparsing.')
-                        loop.run_in_executor(None, self._update_games)
+                if not self.updating_games and self.local_client.ownership_changed():
+                    self.updating_games = True
+                    self._refresh_task = loop.create_task(self._refresh_local_games())
         return
 
     async def shutdown(self):
         log.info("Plugin shutdown.")
+        if self._refresh_task and not self._refresh_task.done():
+            self._refresh_task.cancel()
+            await asyncio.gather(self._refresh_task, return_exceptions=True)
         await self.client.close()
 
 

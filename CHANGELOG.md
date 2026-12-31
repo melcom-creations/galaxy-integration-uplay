@@ -4,6 +4,22 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## v2.0.13-64bit
+
+### Added
+
+- Added support for Ubisoft Connect's VDAT game configuration and ownership files on Windows. The plugin checks both the user profile and the launcher installation folder and can still read older cache files.
+
+### Fixed
+
+- Prevented redundant game status notifications from triggering individual playtime requests that could block the full playtime import at startup.
+- Galaxy can now launch and install games when Ubisoft Connect has only a VDAT ownership file for the signed-in account.
+- Games with different installation and launch IDs can now be detected as running. The plugin also recognizes both Ubisoft Connect log messages used to identify older games without a space ID.
+- Local games without a space ID are matched to online purchases by product ID before the plugin reports newly discovered VDAT entries to Galaxy. This avoids creating a second library entry for the same purchase.
+- A malformed protobuf record inside a game cache no longer prevents the plugin from reading subsequent records with valid boundaries.
+
+---
+
 ## v2.0.12-64bit
 
 ### Fixed for Version 2.0.12-64bit
